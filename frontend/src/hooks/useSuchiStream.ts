@@ -1,4 +1,5 @@
 import { useState, useCallback } from 'react';
+import { useFirewallStore } from '../store/firewallStore';
 
 export type ChatBlock = {
     type: "token" | "correction";
@@ -12,6 +13,10 @@ export function useSuchiStream() {
   const [streamData, setStreamData] = useState<ChatBlock[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const addHallucinationCaught = useFirewallStore(state => state.addHallucinationCaught);
+  const incrementTokens = useFirewallStore(state => state.incrementTokens);
+  const addLog = useFirewallStore(state => state.addLog);
 
   const startStream = useCallback(async (workspace_id: string, prompt: string) => {
     setIsStreaming(true);
@@ -57,6 +62,15 @@ export function useSuchiStream() {
                      return;
                    }
                    if (data.type) {
+                     if (data.type === "token") {
+                         incrementTokens(1);
+                     } else if (data.type === "correction") {
+                         addHallucinationCaught(data.latency_ms || 200);
+                         addLog({
+                             type: 'correct',
+                             message: `Corrected: "${data.original_hallucination}" -> "${data.corrected_text}"`
+                         });
+                     }
                      setStreamData(prev => [...prev, data as ChatBlock]);
                    }
                  } catch (e) {

@@ -5,6 +5,9 @@ from sqlalchemy import delete
 from pydantic import BaseModel
 from typing import List, Any
 import json
+
+from main import state
+from qdrant_client.http.models import Filter, FieldCondition, MatchValue
 from database import get_db, Workspace, Message
 
 router = APIRouter(prefix="/workspaces", tags=["workspaces"])
@@ -68,3 +71,29 @@ async def delete_workspace(workspace_id: str, db: AsyncSession = Depends(get_db)
     await db.execute(delete(Workspace).where(Workspace.id == workspace_id))
     await db.commit()
     return {"status": "success"}
+
+@router.get("/{workspace_id}/vault")
+async def get_vault_documents(workspace_id: str):
+    # Hacky but effective way to get unique filenames: scroll points with filter and collect source strings.
+    try:
+        scroll_result = state.qdrant.scroll(
+            collection_name="ground_truth",
+            scroll_filter=Filter(
+                must=[FieldCondition(key="workspace_id", match=MatchValue(value=workspace_id))]
+            ),
+            limit=10000,
+            with_payload=True,
+            with_vectors=False
+        )
+        points = scroll_result[0]
+        unique_files = {}
+        for p in points:
+            source = p.payload.get("source", "unknown")
+            if source not in unique_files:
+                ext = "PDF" if source.lower().endswith(".pdf") else "TXT" if source.lower().endswith(".txt") else "DOC"
+                unique_files[source] = {"id": source, "name": source, "type": ext, "pages": 1, "chunksIndexed": 0}
+            unique_files[source]["chunksIndexed"] += 1
+            
+        return list(unique_files.values())
+    except Exception as e:
+        return []

@@ -1,6 +1,7 @@
 import os
 import json
 import re
+import time
 from fastapi import APIRouter, Request, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -97,7 +98,9 @@ async def process_sentence(sentence: str, workspace_id: str) -> dict:
     context_text = context.payload.get("text", "")
     source_name = context.payload.get("source", "unknown")
     
+    start_time = time.time()
     rewritten = await rewrite_claim(sentence, context_text)
+    latency_ms = int((time.time() - start_time) * 1000)
     
     # Exact string comparison
     if sentence.strip() != rewritten.strip():
@@ -117,7 +120,8 @@ async def process_sentence(sentence: str, workspace_id: str) -> dict:
             "type": "correction", 
             "original_hallucination": sentence,
             "corrected_text": final_text,
-            "source_file": source_name
+            "source_file": source_name,
+            "latency_ms": latency_ms
         }
 
     return {"type": "token", "text": sentence}
