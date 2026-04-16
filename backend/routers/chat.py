@@ -6,6 +6,8 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 import httpx
 from main import state
+from database import AsyncSessionLocal, Message
+from qdrant_client.http.models import Filter, FieldCondition, MatchValue
 
 router = APIRouter()
 
@@ -19,6 +21,7 @@ CEREBRAS_URL = "https://api.cerebras.ai/v1/chat/completions"
 CEREBRAS_MODEL = "llama3.1-8b"
 
 class ChatRequest(BaseModel):
+    workspace_id: str
     prompt: str
 
 async def get_embedding(text: str):
@@ -27,13 +30,21 @@ async def get_embedding(text: str):
         res.raise_for_status()
         return res.json()["embedding"]
 
-async def find_context(text: str):
+async def find_context(text: str, workspace_id: str):
     try:
         vector = await get_embedding(text)
         search_result = state.qdrant.query_points(
             collection_name="ground_truth",
             query=vector,
-            limit=1
+            limit=1,
+            query_filter=Filter(
+                must=[
+                    FieldCondition(
+                        key="workspace_id",
+                        match=MatchValue(value=workspace_id)
+                    )
+                ]
+            )
         )
         if search_result and search_result.points:
             return search_result.points[0]
@@ -70,18 +81,18 @@ Claim: {claim}"""
             print(f"Cerebras rewrite failed: {e}")
             return claim
 
-async def process_sentence(sentence: str):
+async def process_sentence(sentence: str, workspace_id: str) -> dict:
     # Detect claims using spacy
     doc = state.nlp(sentence)
     has_claim = any(ent.label_ in {"ORG", "GPE", "DATE", "MONEY", "CARDINAL"} for ent in doc.ents)
     
     if not has_claim:
-        return sentence
+        return {"type": "token", "text": sentence}
 
     # Pause and fact check
-    context = await find_context(sentence)
+    context = await find_context(sentence, workspace_id)
     if not context:
-        return sentence
+        return {"type": "token", "text": sentence}
     
     context_text = context.payload.get("text", "")
     source_name = context.payload.get("source", "unknown")
@@ -91,7 +102,6 @@ async def process_sentence(sentence: str):
     # Exact string comparison
     if sentence.strip() != rewritten.strip():
         # Keep punctuation
-        # Assuming punctuation is at the end of the original sentence.
         original_punct = sentence[-1] if sentence and sentence[-1] in ".!?" else ""
         rewritten_clean = rewritten.strip()
         if rewritten_clean and rewritten_clean[-1] in ".!?":
@@ -101,18 +111,33 @@ async def process_sentence(sentence: str):
         trailing_spaces_match = re.search(r'(\s+)$', sentence)
         trailing_spaces = trailing_spaces_match.group(1) if trailing_spaces_match else ""
         
-        final_text = f'{rewritten_clean}{original_punct}'
-        return f'<correction source="{source_name}">{final_text}</correction>{trailing_spaces}'
+        final_text = f'{rewritten_clean}{original_punct}{trailing_spaces}'
+        
+        return {
+            "type": "correction", 
+            "original_hallucination": sentence,
+            "corrected_text": final_text,
+            "source_file": source_name
+        }
 
-    return sentence
+    return {"type": "token", "text": sentence}
 
 @router.post("/chat")
 async def chat_stream(req: ChatRequest):
     async def event_generator():
         client = httpx.AsyncClient(timeout=120.0)
         buffer = ""
+        full_assistant_message = []
+        
         try:
-            async with client.stream("POST", OLLAMA_URL_CHAT, json={"model": PRIMARY_MODEL, "prompt": req.prompt}) as response:
+            # save user prompt immediately
+            async with AsyncSessionLocal() as db:
+                user_msg = Message(workspace_id=req.workspace_id, role="user", content=req.prompt)
+                db.add(user_msg)
+                await db.commit()
+
+            system_prompt = "You are a helpful document analysis assistant. Your task is to answer user questions based on provided context. Do not give legal disclaimers unless explicitly asked. If you are unsure, provide your best interpretation of the text provided."
+            async with client.stream("POST", OLLAMA_URL_CHAT, json={"model": PRIMARY_MODEL, "system": system_prompt, "prompt": req.prompt}) as response:
                 response.raise_for_status()
                 async for chunk in response.aiter_lines():
                     if not chunk: continue
@@ -121,23 +146,33 @@ async def chat_stream(req: ChatRequest):
                         token = data.get("response", "")
                         buffer += token
                         
-                        # Sentence detection (very basic)
-                        match = re.search(r'(?<=[.!?])\s', buffer)
-                        if match:
-                            split_idx = match.start() + 1 # Include the space
-                            sentence = buffer[:split_idx]
-                            buffer = buffer[split_idx:]
-                            
-                            processed = await process_sentence(sentence)
-                            yield f"data: {json.dumps({'text': processed})}\n\n"
+                        # Spacy Semantic sentence detection
+                        doc = state.nlp(buffer)
+                        sentences = list(doc.sents)
+                        
+                        if len(sentences) > 1:
+                            for s in sentences[:-1]:
+                                sentence_str = s.text_with_ws
+                                processed = await process_sentence(sentence_str, req.workspace_id)
+                                full_assistant_message.append(processed)
+                                yield f"data: {json.dumps(processed)}\n\n"
+                            buffer = sentences[-1].text_with_ws
                     except json.JSONDecodeError:
                         pass
         except Exception as e:
              yield f"data: {json.dumps({'error': str(e)})}\n\n"
         finally:
             if buffer.strip():
-                processed = await process_sentence(buffer)
-                yield f"data: {json.dumps({'text': processed})}\n\n"
+                processed = await process_sentence(buffer, req.workspace_id)
+                full_assistant_message.append(processed)
+                yield f"data: {json.dumps(processed)}\n\n"
+                
+            # save assistant message block
+            async with AsyncSessionLocal() as db:
+                assistant_msg = Message(workspace_id=req.workspace_id, role="assistant", content=json.dumps(full_assistant_message))
+                db.add(assistant_msg)
+                await db.commit()
+                
             yield "data: [DONE]\n\n"
             await client.aclose()
             

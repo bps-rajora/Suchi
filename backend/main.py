@@ -26,6 +26,10 @@ async def lifespan(app: FastAPI):
     except OSError:
         download("en_core_web_sm")
         state.nlp = spacy.load("en_core_web_sm")
+        
+    # Init DB
+    from database import init_db
+    await init_db()
     
     # Initialize Qdrant Client (local file storage)
     os.makedirs("./qdrant_storage", exist_ok=True)
@@ -61,7 +65,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-from routers import upload, chat
+from routers import upload, chat, workspaces
 
 @app.get("/")
 def read_root():
@@ -69,6 +73,7 @@ def read_root():
 
 app.include_router(upload.router)
 app.include_router(chat.router)
+app.include_router(workspaces.router)
 
 if __name__ == "__main__":
     import uvicorn

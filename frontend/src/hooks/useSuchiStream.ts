@@ -1,31 +1,32 @@
 import { useState, useCallback } from 'react';
 
+export type ChatBlock = {
+    type: "token" | "correction";
+    text?: string;
+    original_hallucination?: string;
+    corrected_text?: string;
+    source_file?: string;
+};
+
 export function useSuchiStream() {
-  const [streamData, setStreamData] = useState("");
+  const [streamData, setStreamData] = useState<ChatBlock[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const startStream = useCallback(async (prompt: string) => {
+  const startStream = useCallback(async (workspace_id: string, prompt: string) => {
     setIsStreaming(true);
-    setStreamData("");
     setError(null);
+    setStreamData([]); // clear for new generation
 
     try {
       const response = await fetch("http://localhost:8000/chat", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ prompt }),
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ workspace_id, prompt }),
       });
 
-      if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`);
-      }
-
-      if (!response.body) {
-        throw new Error("No response body");
-      }
+      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+      if (!response.body) throw new Error("No response body");
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
@@ -55,8 +56,8 @@ export function useSuchiStream() {
                      setIsStreaming(false);
                      return;
                    }
-                   if (data.text) {
-                     setStreamData(prev => prev + data.text);
+                   if (data.type) {
+                     setStreamData(prev => [...prev, data as ChatBlock]);
                    }
                  } catch (e) {
                    console.error("JSON parse error:", e, dataStr);
@@ -73,5 +74,5 @@ export function useSuchiStream() {
     }
   }, []);
 
-  return { streamData, isStreaming, error, startStream };
+  return { streamData, setStreamData, isStreaming, error, startStream };
 }

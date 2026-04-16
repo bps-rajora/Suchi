@@ -1,5 +1,5 @@
 import os
-from fastapi import APIRouter, UploadFile, File, HTTPException
+from fastapi import APIRouter, UploadFile, File, Form, HTTPException
 from pydantic import BaseModel
 import httpx
 from main import state
@@ -59,7 +59,7 @@ def chunk_text(text: str) -> List[str]:
     return chunks
 
 @router.post("/upload")
-async def upload_file(file: UploadFile = File(...)):
+async def upload_file(workspace_id: str = Form(...), file: UploadFile = File(...)):
     try:
         content = await file.read()
         text = extract_text(file, content)
@@ -78,7 +78,8 @@ async def upload_file(file: UploadFile = File(...)):
                 "vector": vector,
                 "payload": {
                     "source": file.filename,
-                    "text": chunk
+                    "text": chunk,
+                    "workspace_id": workspace_id
                 }
             })
         
